@@ -84,13 +84,16 @@ object AppUpdateManager {
                 val apiUrl = "https://api.github.com/repos/$repoPath/releases/latest"
                 val connection = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
+                    useCaches = false
                     setRequestProperty("Accept", "application/vnd.github.v3+json")
+                    setRequestProperty("Cache-Control", "no-cache")
                     setRequestProperty("User-Agent", "rifqyzakaria-HSync")
                     connectTimeout = 8000
                     readTimeout = 8000
                 }
 
-                if (connection.responseCode == 200) {
+                val responseCode = connection.responseCode
+                if (responseCode == 200) {
                     val response = connection.inputStream.bufferedReader().use { it.readText() }
                     val json = JSONObject(response)
 
@@ -128,7 +131,16 @@ object AppUpdateManager {
                         }
                     }
                 } else {
-                    Log.w(TAG, "GitHub API code: ${connection.responseCode}")
+                    Log.w(TAG, "GitHub API code: $responseCode")
+                    mainHandler.post {
+                        if (showUpToDateToast) {
+                            Toast.makeText(
+                                context,
+                                "Gagal memeriksa pembaruan GitHub (HTTP $responseCode)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Gagal memeriksa pembaruan GitHub: ${e.message}")

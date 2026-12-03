@@ -1,6 +1,7 @@
 package com.motocompanion.gps
 
 import android.location.Location
+import android.os.SystemClock
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -25,6 +26,7 @@ class GpsStabilizer {
         private const val MAX_GOOD_ACCURACY_M = 12.0f
         private const val OUTLIER_ACCURACY_SPIKE_M = 28.0f
         private const val MAX_OUTLIER_HOLD_MS = 3500L
+        private const val MAX_STALE_FIX_AGE_NS = 5_000_000_000L // 5 detik
     }
 
     private var smoothedSin = 0.0
@@ -41,10 +43,20 @@ class GpsStabilizer {
      */
     fun processLocation(location: Location, satellitesInFix: Int = 0): StabilizedGpsData {
         val nowMs = System.currentTimeMillis()
+        val nowElapsedNs = SystemClock.elapsedRealtimeNanos()
         val prevGood = lastGoodLocation
 
+        // 0. Abaikan fix lokasi basi (cached > 5 detik) jika kita sudah punya lokasi terbaru yang lebih segar
+        val fixAgeNs = nowElapsedNs - location.elapsedRealtimeNanos
+        val isStaleFix = prevGood != null &&
+                location.elapsedRealtimeNanos > 0L &&
+                fixAgeNs > MAX_STALE_FIX_AGE_NS &&
+                location.elapsedRealtimeNanos <= prevGood.elapsedRealtimeNanos
+
         // 1. Filter Anti-Multipath / Anti-Teleport (Cegah "Mengubah Rute" akibat lonjakan sinyal sesaat)
-        val effectiveLocation = if (
+        val effectiveLocation = if (isStaleFix) {
+            prevGood!!
+        } else if (
             prevGood != null &&
             prevGood.accuracy <= MAX_GOOD_ACCURACY_M &&
             location.accuracy > OUTLIER_ACCURACY_SPIKE_M &&
@@ -59,7 +71,7 @@ class GpsStabilizer {
             location
         }
 
-        val rawSpeedKmh = if (effectiveLocation.hasSpeed()) {
+        val rawSpeedKmh = if (effectiveLocation.hasSpeed() && effectiveLocation.speed.isFinite()) {
             (effectiveLocation.speed * 3.6f).coerceAtLeast(0f)
         } else {
             0f

@@ -414,6 +414,79 @@ object MediaControlDispatcher {
     }
 
     /**
+     * Memutus / menjeda pemutar musik (internal maupun eksternal) secara aman saat Bluetooth
+     * dashboard motor terputus. Tidak pernah membangunkan aplikasi yang sedang tidur dan
+     * tidak pernah memakai tombol toggle PLAY_PAUSE agar musik yang sudah jeda tidak ikut menyala.
+     */
+    fun pauseActiveExternalPlayer(context: Context) {
+        val selectedPkg = getSelectedPackage(context)
+        if (selectedPkg == INTERNAL_PACKAGE_ID) {
+            return
+        }
+
+        val eventTime = SystemClock.uptimeMillis()
+        val pauseDown = KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0)
+        val pauseUp = KeyEvent(eventTime, eventTime, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0)
+
+        var pausedAnySession = false
+
+        // 1. Jeda semua MediaController eksternal yang sedang memutar (PLAYING / BUFFERING)
+        try {
+            val mediaSessionManager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+            if (mediaSessionManager != null) {
+                val componentName = ComponentName(context, NotificationAnnouncerService::class.java)
+                val activeSessions = mediaSessionManager.getActiveSessions(componentName)
+                for (controller in activeSessions) {
+                    if (controller.packageName == context.packageName) continue
+                    val state = controller.playbackState?.state
+                    val isTargetOrPlaying = controller.packageName.equals(selectedPkg, ignoreCase = true) ||
+                            state == PlaybackState.STATE_PLAYING ||
+                            state == PlaybackState.STATE_BUFFERING
+                    if (isTargetOrPlaying && (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING)) {
+                        try {
+                            controller.transportControls.pause()
+                            controller.dispatchMediaButtonEvent(pauseDown)
+                            controller.dispatchMediaButtonEvent(pauseUp)
+                            pausedAnySession = true
+                            Log.i(TAG, "Menjeda pemutar aktif ${controller.packageName} karena Bluetooth terputus")
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Gagal menjeda controller ${controller.packageName}: ${e.message}")
+                        }
+                    }
+                }
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Tidak ada izin Notification Listener saat menjeda pemutar: ${e.message}")
+        } catch (e: Exception) {
+            Log.w(TAG, "Error menjeda active sessions: ${e.message}")
+        }
+
+        // 2. Fallback: jika audio musik perangkat keras masih aktif atau belum ada session yang dijeda,
+        //    kirim KEYCODE_MEDIA_PAUSE (idempoten, tidak akan memutar ulang musik yang sudah jeda)
+        try {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (!pausedAnySession || audioManager?.isMusicActive == true) {
+                audioManager?.dispatchMediaKeyEvent(pauseDown)
+                audioManager?.dispatchMediaKeyEvent(pauseUp)
+
+                val downBroadcast = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
+                    setPackage(selectedPkg)
+                    putExtra(Intent.EXTRA_KEY_EVENT, pauseDown)
+                }
+                val upBroadcast = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
+                    setPackage(selectedPkg)
+                    putExtra(Intent.EXTRA_KEY_EVENT, pauseUp)
+                }
+                context.sendBroadcast(downBroadcast)
+                context.sendBroadcast(upBroadcast)
+                Log.i(TAG, "Fallback KEYCODE_MEDIA_PAUSE dikirim ke $selectedPkg saat Bluetooth terputus")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Fallback pause saat Bluetooth terputus gagal: ${e.message}")
+        }
+    }
+
+    /**
      * Membuka aplikasi pemutar media yang sedang dipilih
      */
     fun launchSelectedPlayer(context: Context) {

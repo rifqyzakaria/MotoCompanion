@@ -1,13 +1,18 @@
 package com.motocompanion.service
 
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -69,13 +74,66 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
         var activeIncomingCallerName: String? = null
             private set
 
+        @Volatile
+        private var activeInstance: MediaSessionService? = null
+
         fun setIncomingWhatsAppCaller(callerName: String?) {
             activeIncomingCallerName = callerName
+        }
+
+        /**
+         * Menghentikan pemutaran internal dan menonaktifkan MediaSession secara langsung (aman dari background).
+         */
+        fun forceStopInternalPlayback(context: Context) {
+            try {
+                activeInstance?.stopInternalMediaPlayerOnly()
+            } catch (_: Exception) {}
+            isPlaying = false
+
+            try {
+                sharedMediaSession?.let { session ->
+                    val stoppedState = PlaybackStateCompat.Builder()
+                        .setActions(
+                            PlaybackStateCompat.ACTION_PLAY or
+                                    PlaybackStateCompat.ACTION_PAUSE or
+                                    PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                                    PlaybackStateCompat.ACTION_STOP
+                        )
+                        .setState(PlaybackStateCompat.STATE_STOPPED, 0L, 0.0f, SystemClock.elapsedRealtime())
+                        .build()
+                    session.setPlaybackState(stoppedState)
+                    session.isActive = false
+                }
+            } catch (_: Exception) {}
+
+            try {
+                context.sendBroadcast(Intent(BROADCAST_TRACK_CHANGED).setPackage(context.packageName))
+            } catch (_: Exception) {}
         }
     }
 
     private lateinit var mediaSession: MediaSessionCompat
     private var mediaPlayer: MediaPlayer? = null
+    private var isInForeground = false
+    private var lastNotifTitle = ""
+    private var lastNotifArtist = ""
+    private var lastNotifPlaying: Boolean? = null
+    private var isBecomingNoisyRegistered = false
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                Log.i(tag, "🔇 Audio route terputus (ACTION_AUDIO_BECOMING_NOISY) -> Menjeda pemutar otomatis")
+                val selectedPkg = MediaControlDispatcher.getSelectedPackage(this@MediaSessionService)
+                if (selectedPkg == MediaControlDispatcher.INTERNAL_PACKAGE_ID) {
+                    if (isPlaying) pauseTrack()
+                } else {
+                    forcePausedState()
+                    MediaControlDispatcher.pauseActiveExternalPlayer(this@MediaSessionService)
+                }
+            }
+        }
+    }
 
     private val syncHandler = Handler(Looper.getMainLooper())
     private var lastSyncedTitle = ""
@@ -84,22 +142,55 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
 
     private val syncRunnable = object : Runnable {
         override fun run() {
-            val selectedPkg = MediaControlDispatcher.getSelectedPackage(this@MediaSessionService)
-            if (selectedPkg != MediaControlDispatcher.INTERNAL_PACKAGE_ID) {
-                syncExternalPlayer()
+            if (::mediaSession.isInitialized && mediaSession.isActive) {
+                val selectedPkg = MediaControlDispatcher.getSelectedPackage(this@MediaSessionService)
+                if (selectedPkg != MediaControlDispatcher.INTERNAL_PACKAGE_ID) {
+                    syncExternalPlayer()
+                }
             }
-            syncHandler.postDelayed(this, 1000L)
+            syncHandler.postDelayed(this, 2000L)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
 
         initMediaSession()
         loadLocalSongs()
+        registerBecomingNoisyReceiver()
 
-        // Mulai background sync loop setiap 1 detik agar RoadSync & PCX TFT selalu menerima lagu terkini
+        // Mulai background sync loop hemat-resource (2 detik, hanya update saat ada perubahan track/state)
         syncHandler.post(syncRunnable)
+    }
+
+    private fun registerBecomingNoisyReceiver() {
+        if (isBecomingNoisyRegistered) return
+        try {
+            val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(becomingNoisyReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(becomingNoisyReceiver, filter)
+            }
+            isBecomingNoisyRegistered = true
+        } catch (e: Exception) {
+            Log.w(tag, "Gagal mendaftarkan ACTION_AUDIO_BECOMING_NOISY: ${e.message}")
+        }
+    }
+
+    private fun stopInternalMediaPlayerOnly() {
+        try {
+            mediaPlayer?.let { mp ->
+                if (mp.isPlaying) {
+                    mp.pause()
+                }
+                mp.stop()
+                mp.release()
+            }
+        } catch (_: Exception) {}
+        mediaPlayer = null
+        isPlaying = false
     }
 
     private fun getSupportedActions(): Long {
@@ -248,11 +339,12 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
 
         val initialTitle = if (trackInfo != null && trackInfo.isPlaying) trackInfo.title else "Putar $selectedName"
         val initialArtist = if (trackInfo != null && trackInfo.isPlaying) trackInfo.artist else "H-Sync Honda"
-        val initialState = if (trackInfo != null && trackInfo.isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PLAYING
+        val initialPlaying = trackInfo?.isPlaying == true
+        val initialState = if (initialPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
 
         val playbackState = PlaybackStateCompat.Builder()
             .setActions(getSupportedActions())
-            .setState(initialState, trackInfo?.positionMs ?: 0L, 1.0f, SystemClock.elapsedRealtime())
+            .setState(initialState, trackInfo?.positionMs ?: 0L, if (initialPlaying) 1.0f else 0.0f, SystemClock.elapsedRealtime())
             .build()
         mediaSession.setPlaybackState(playbackState)
 
@@ -271,8 +363,8 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
         lastSyncedArtist = initialArtist
         lastSyncedState = initialState
 
-        updateForegroundNotification(initialTitle, initialArtist, true)
-        broadcastSpotifyState(initialTitle, initialArtist, selectedName, true, trackInfo?.durationMs ?: 180000L, trackInfo?.positionMs ?: 0L)
+        updateForegroundNotification(initialTitle, initialArtist, initialPlaying)
+        broadcastSpotifyState(initialTitle, initialArtist, selectedName, initialPlaying, trackInfo?.durationMs ?: 180000L, trackInfo?.positionMs ?: 0L)
     }
 
     fun loadLocalSongs() {
@@ -416,6 +508,9 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
      * mendeteksi bahwa pemutar musik sedang aktif dan tidak menghentikannya saat berkendara.
      */
     fun updateForegroundNotification(title: String, artist: String, isPlaying: Boolean) {
+        if (isInForeground && title == lastNotifTitle && artist == lastNotifArtist && isPlaying == lastNotifPlaying) {
+            return
+        }
         try {
             val openIntent = Intent(this, MainActivity::class.java)
             val pendingOpen = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE)
@@ -461,9 +556,25 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
                 )
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setOngoing(isPlaying)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
                 .build()
 
-            startForeground(1001, notification)
+            if (!isInForeground) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                } else {
+                    startForeground(1001, notification)
+                }
+                isInForeground = true
+            } else {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.notify(1001, notification)
+            }
+
+            lastNotifTitle = title
+            lastNotifArtist = artist
+            lastNotifPlaying = isPlaying
         } catch (e: Exception) {
             Log.e(tag, "Gagal update foreground notification: ${e.message}")
         }
@@ -507,6 +618,9 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
             handleStopService()
             return START_NOT_STICKY
         }
+        if (intent?.action != ACTION_STOP_SERVICE && !mediaSession.isActive) {
+            mediaSession.isActive = true
+        }
         MediaButtonReceiver.handleIntent(mediaSession, intent)
         when (intent?.action) {
             ACTION_STOP_SERVICE -> {
@@ -532,14 +646,23 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
     private fun handleStopService() {
         Log.i(tag, "handleStopService: Menghentikan service dan membersihkan notifikasi latar belakang")
         syncHandler.removeCallbacksAndMessages(null)
-        mediaPlayer?.stop()
-        mediaPlayer?.release()
-        mediaPlayer = null
-        isPlaying = false
+        stopInternalMediaPlayerOnly()
+        isInForeground = false
+        lastNotifTitle = ""
+        lastNotifArtist = ""
+        lastNotifPlaying = null
+        lastSyncedState = PlaybackStateCompat.STATE_STOPPED
+        try {
+            updatePlaybackState(PlaybackStateCompat.STATE_STOPPED)
+            mediaSession.isActive = false
+        } catch (_: Exception) {}
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {}
         broadcastSpotifyState("H-Sync Standby", "Honda RoadSync", "H-Sync", false, 0L, 0L)
+        try {
+            sendBroadcast(Intent(BROADCAST_TRACK_CHANGED).setPackage(packageName))
+        } catch (_: Exception) {}
         stopSelf()
     }
 
@@ -730,7 +853,8 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
         val targetState = if (trackInfo.isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
         val duration = if (trackInfo.durationMs > 0) trackInfo.durationMs else 180000L
 
-        var changed = false
+        var metadataChanged = false
+        var stateChanged = false
 
         if (title != lastSyncedTitle || artist != lastSyncedArtist) {
             lastSyncedTitle = title
@@ -745,23 +869,28 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
                 .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration)
                 .build()
             mediaSession.setMetadata(metadata)
-            changed = true
+            metadataChanged = true
             Log.d(tag, "Synced track info ke RoadSync & TFT PCX: $title - $artist")
         }
 
-        if (targetState != lastSyncedState || changed) {
+        if (targetState != lastSyncedState || metadataChanged) {
             lastSyncedState = targetState
             val playbackState = PlaybackStateCompat.Builder()
                 .setActions(getSupportedActions())
                 .setState(targetState, trackInfo.positionMs, if (targetState == PlaybackStateCompat.STATE_PLAYING) 1.0f else 0.0f, SystemClock.elapsedRealtime())
                 .build()
             mediaSession.setPlaybackState(playbackState)
+            stateChanged = true
             Log.d(tag, "Synced state ke RoadSync & TFT PCX: $targetState")
         }
 
-        val isNowPlaying = (targetState == PlaybackStateCompat.STATE_PLAYING)
-        updateForegroundNotification(title, artist, isNowPlaying)
-        broadcastSpotifyState(title, artist, trackInfo.appName.ifBlank { selectedName }, isNowPlaying, duration, trackInfo.positionMs)
+        // PENTING: Hanya kirim update notifikasi & broadcast Spotify SAAT track atau status play/pause berubah!
+        // Mencegah banjir NotificationManager & BLE GATT yang menyebabkan Maps Turn-by-Turn di RoadSync lag/error.
+        if (metadataChanged || stateChanged) {
+            val isNowPlaying = (targetState == PlaybackStateCompat.STATE_PLAYING)
+            updateForegroundNotification(title, artist, isNowPlaying)
+            broadcastSpotifyState(title, artist, trackInfo.appName.ifBlank { selectedName }, isNowPlaying, duration, trackInfo.positionMs)
+        }
     }
 
     fun updateExternalPlayerMetadata() {
@@ -778,6 +907,9 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
             return null
         }
         Log.i(tag, "MediaBrowser client connected: $clientPackageName")
+        if (::mediaSession.isInitialized && !mediaSession.isActive) {
+            mediaSession.isActive = true
+        }
         if (RoadSyncBridge.KNOWN_ROADSYNC_PACKAGES.contains(clientPackageName)) {
             RoadSyncBridge.startAllServices(this, "MediaBrowser RoadSync ($clientPackageName)")
         }
@@ -824,7 +956,17 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         syncHandler.removeCallbacksAndMessages(null)
-        mediaPlayer?.release()
+        if (isBecomingNoisyRegistered) {
+            try {
+                unregisterReceiver(becomingNoisyReceiver)
+            } catch (_: Exception) {}
+            isBecomingNoisyRegistered = false
+        }
+        stopInternalMediaPlayerOnly()
+        isInForeground = false
     }
 }

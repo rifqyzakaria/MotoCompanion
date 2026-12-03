@@ -57,6 +57,16 @@ object RoadSyncBridge {
     @Volatile
     private var hasAppliedSessionVolume: Boolean = false
 
+    @Volatile
+    private var lastBluetoothDisconnectTimestampMs: Long = 0L
+
+    private const val BT_DISCONNECT_COOLDOWN_MS = 10_000L
+
+    fun isInBluetoothDisconnectCooldown(): Boolean {
+        val elapsed = System.currentTimeMillis() - lastBluetoothDisconnectTimestampMs
+        return elapsed in 0..BT_DISCONNECT_COOLDOWN_MS
+    }
+
     /**
      * Memeriksa apakah aplikasi resmi Honda RoadSync memiliki izin "Akses Notifikasi" (Notification Access) di Android.
      * Izin ini WAJIB dimiliki oleh Honda RoadSync sendiri agar Headunit motor dapat menampilkan:
@@ -242,8 +252,12 @@ object RoadSyncBridge {
         }
     }
 
-    fun isTargetDeviceName(name: String?): Boolean {
-        if (name == null) return false
+    fun clearConnectedTargetDevices() {
+        activeConnectedTargetDevices.clear()
+    }
+
+    fun isBikeDashboardDeviceName(name: String?): Boolean {
+        if (name.isNullOrBlank()) return false
         val lower = name.lowercase()
         return lower.contains("honda") || lower.contains("roadsync") ||
                 lower.contains("hsvcs") || lower.contains("btu") ||
@@ -254,12 +268,21 @@ object RoadSyncBridge {
                 lower.contains("vario") || lower.contains("stylo") ||
                 lower.contains("hawk") || lower.contains("africa") ||
                 lower.contains("meter") || lower.contains("tft") ||
-                lower.contains("moto") || lower.contains("scooter") ||
-                lower.contains("intercom") || lower.contains("sena") ||
+                lower.contains("moto") || lower.contains("scooter")
+    }
+
+    fun isIntercomDeviceName(name: String?): Boolean {
+        if (name.isNullOrBlank()) return false
+        val lower = name.lowercase()
+        return lower.contains("intercom") || lower.contains("sena") ||
                 lower.contains("cardo") || lower.contains("ejeas") ||
                 lower.contains("freedconn") || lower.contains("maxto") ||
                 lower.contains("retouch") || lower.contains("parani") ||
                 lower.contains("helmet") || lower.contains("headset")
+    }
+
+    fun isTargetDeviceName(name: String?): Boolean {
+        return isBikeDashboardDeviceName(name) || isIntercomDeviceName(name)
     }
 
     fun isAutoStartEnabled(context: Context): Boolean {
@@ -360,6 +383,28 @@ object RoadSyncBridge {
         }
     }
 
+    /**
+     * Memutus pemutar musik (internal & eksternal) secara instan dan mematikan seluruh layanan H-Sync
+     * ketika koneksi Bluetooth dari dashboard motor ke HP terputus.
+     */
+    fun disconnectPlayerOnBluetoothLost(context: Context, triggerSource: String = "") {
+        lastBluetoothDisconnectTimestampMs = System.currentTimeMillis()
+        Log.i(TAG, "🔌 Memutus pemutar musik karena Bluetooth terputus ($triggerSource)")
+
+        // 1. Jeda pemutar eksternal (BitChord, Spotify, YouTube Music, dll.) yang sedang aktif
+        try {
+            MediaControlDispatcher.pauseActiveExternalPlayer(context.applicationContext)
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal menjeda pemutar eksternal saat BT terputus: ${e.message}")
+        }
+
+        // 2. Hentikan pemutar internal & nonaktifkan MediaSession secara langsung (aman meski di background)
+        MediaSessionService.forceStopInternalPlayback(context.applicationContext)
+
+        // 3. Hentikan seluruh layanan H-Sync (MediaSessionService & GpsTrackingService)
+        stopAllServices(context, triggerSource)
+    }
+
     fun stopAllServices(context: Context, triggerSource: String = "") {
         Log.i(TAG, "🔴 Mematikan H-Sync secara otomatis (Trigger: $triggerSource)")
         isRoadSyncActive = false
@@ -367,6 +412,7 @@ object RoadSyncBridge {
         sessionConnectTimestampMs = 0L
         setCompanionActive(context, false)
         MediaSessionService.setIncomingWhatsAppCaller(null)
+        MediaSessionService.forceStopInternalPlayback(context.applicationContext)
 
         val mediaServiceIntent = Intent(context, MediaSessionService::class.java).apply {
             action = MediaSessionService.ACTION_STOP_SERVICE
@@ -439,9 +485,13 @@ object RoadSyncBridge {
         }
     }
 
-    fun getConnectedDeviceName(context: Context): String? {
-        if (activeConnectedTargetDevices.isNotEmpty()) {
-            return activeConnectedTargetDevices.firstOrNull()
+    fun getConnectedDeviceName(context: Context, excludeDeviceName: String? = null): String? {
+        val excluded = excludeDeviceName?.trim()
+        val cached = activeConnectedTargetDevices.firstOrNull { name ->
+            excluded.isNullOrBlank() || !name.equals(excluded, ignoreCase = true)
+        }
+        if (cached != null) {
+            return cached
         }
 
         try {
@@ -458,20 +508,27 @@ object RoadSyncBridge {
             // 1. Prioritaskan perangkat target yang terverifikasi aktif via refleksi ACL isConnected()
             bondedDevices?.forEach { device ->
                 val name = try { device.name ?: "" } catch (_: SecurityException) { "" }
+                if (excluded != null && name.equals(excluded, ignoreCase = true)) return@forEach
                 if (isTargetDeviceName(name) && isBluetoothDeviceActuallyConnected(device)) {
                     activeConnectedTargetDevices.add(name)
                     return name
                 }
             }
 
-            // 2. Fallback untuk perangkat BLE Honda RoadSync (di mana isConnected() Classic ACL kadang false namun A2DP/HFP aktif)
-            if (isBluetoothAudioRouteConnected(context)) {
-                val pairedTarget = bondedDevices?.firstOrNull { device ->
-                    val name = try { device.name ?: "" } catch (_: SecurityException) { "" }
-                    isTargetDeviceName(name)
-                }
-                if (pairedTarget != null) {
-                    return try { pairedTarget.name } catch (_: SecurityException) { "Honda Headunit" }
+            // 2. Periksa koneksi GATT/BLE aktif (khusus dashboard Honda RoadSync BTU via BLE)
+            val gattConnected = try {
+                bm.getConnectedDevices(BluetoothProfile.GATT)
+            } catch (_: SecurityException) {
+                emptyList()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            for (device in gattConnected) {
+                val name = try { device.name ?: "" } catch (_: SecurityException) { "" }
+                if (excluded != null && name.equals(excluded, ignoreCase = true)) continue
+                if (isTargetDeviceName(name)) {
+                    activeConnectedTargetDevices.add(name)
+                    return name
                 }
             }
         } catch (e: Exception) {

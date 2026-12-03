@@ -16,6 +16,7 @@ import android.location.LocationManager
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
@@ -34,6 +35,7 @@ import com.motocompanion.R
 import com.motocompanion.gps.GpsStabilizer
 import com.motocompanion.gps.StabilizedGpsData
 import com.motocompanion.ui.MainActivity
+import com.motocompanion.util.RoadSyncBridge
 
 /**
  * Layanan Live GPS Kooperatif berbasis Google Play Services FusedLocationProvider:
@@ -71,8 +73,10 @@ class GpsTrackingService : Service(), LocationListener {
     private val gpsStabilizer = GpsStabilizer()
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var gpsWorkerThread: HandlerThread? = null
     private var isTrackingStarted = false
     private var lastNotificationUpdateMs = 0L
+    private var lastNotifLockedState: Boolean? = null
 
     private val fusedLocationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -109,14 +113,17 @@ class GpsTrackingService : Service(), LocationListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!hasAnyLocationPermission()) {
+        if (!hasAnyLocationPermission() ||
+            RoadSyncBridge.isAndroidAutoConnected(this) ||
+            !RoadSyncBridge.isGpsRealtimeEnabled(this)
+        ) {
             stopSelf()
             return START_NOT_STICKY
         }
         if (!isTrackingStarted) {
             startCooperativeFusedGps()
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun startForegroundSafely(statusText: String): Boolean {
@@ -151,13 +158,25 @@ class GpsTrackingService : Service(), LocationListener {
         }
     }
 
+    private fun getOrStartWorkerLooper(): Looper {
+        val existing = gpsWorkerThread
+        if (existing != null && existing.isAlive) {
+            return existing.looper
+        }
+        val thread = HandlerThread("MotoGpsWorker").apply { start() }
+        gpsWorkerThread = thread
+        return thread.looper
+    }
+
     @SuppressLint("MissingPermission")
     private fun startCooperativeFusedGps() {
         if (isTrackingStarted) return
         isTrackingStarted = true
 
-        // Gunakan satu stream kooperatif FusedLocationProvider (1000ms stabil) yang berbagi bus lokasi
-        // bersama Google Maps & Honda RoadSync tanpa mengganggu koneksi BLE atau mereset GNSS
+        val workerLooper = getOrStartWorkerLooper()
+
+        // Gunakan satu stream kooperatif FusedLocationProvider (1000ms, maxUpdateDelay=0 tanpa batching)
+        // di background HandlerThread agar Google Maps & Honda RoadSync berbagi bus lokasi secara realtime tanpa lag.
         try {
             val client = LocationServices.getFusedLocationProviderClient(this)
             fusedLocationClient = client
@@ -168,28 +187,38 @@ class GpsTrackingService : Service(), LocationListener {
 
             val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
                 .setMinUpdateIntervalMillis(500L)
+                .setMaxUpdateDelayMillis(0L)
                 .setMinUpdateDistanceMeters(0.0f)
                 .setGranularity(Granularity.GRANULARITY_FINE)
                 .setWaitForAccurateLocation(false)
                 .build()
 
-            client.requestLocationUpdates(request, fusedLocationCallback, Looper.getMainLooper())
-            Log.i(tag, "Cooperative Fused Live GPS aktif (1000ms, ramah RoadSync & Google Maps)")
+            client.requestLocationUpdates(request, fusedLocationCallback, workerLooper)
+                .addOnFailureListener { err ->
+                    Log.w(tag, "FusedLocationProvider async error, beralih ke GPS_PROVIDER: ${err.message}")
+                    fallbackToSystemGpsProvider(workerLooper)
+                }
+            Log.i(tag, "Cooperative Fused Live GPS aktif (1000ms, 0ms delay, worker thread, ramah RoadSync & Google Maps)")
         } catch (e: Exception) {
             Log.w(tag, "FusedLocationProvider tidak tersedia, fallback ke GPS_PROVIDER standar: ${e.message}")
-            try {
-                if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                    locationManager.requestLocationUpdates(
-                        LocationManager.GPS_PROVIDER,
-                        1000L,
-                        0.0f,
-                        this,
-                        Looper.getMainLooper()
-                    )
-                }
-            } catch (ex: Exception) {
-                Log.e(tag, "Fallback GPS_PROVIDER gagal: ${ex.message}")
+            fallbackToSystemGpsProvider(workerLooper)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun fallbackToSystemGpsProvider(looper: Looper) {
+        try {
+            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                locationManager.requestLocationUpdates(
+                    LocationManager.GPS_PROVIDER,
+                    1000L,
+                    0.0f,
+                    this,
+                    looper
+                )
             }
+        } catch (ex: Exception) {
+            Log.e(tag, "Fallback GPS_PROVIDER gagal: ${ex.message}")
         }
     }
 
@@ -213,10 +242,13 @@ class GpsTrackingService : Service(), LocationListener {
         }
         sendBroadcast(intent)
 
-        // Update notifikasi halus setiap 3 detik agar tidak membebani NotificationManager RoadSync
+        // Update notifikasi HANYA saat status lock GPS berubah atau maksimal 30 detik sekali
+        // agar NotificationListenerService milik Honda RoadSync 100% bebas untuk navigasi Google Maps Turn-by-Turn.
         val now = System.currentTimeMillis()
-        if (now - lastNotificationUpdateMs >= 3000L) {
+        val lockStateChanged = (lastNotifLockedState != stabilized.isRealtimeLocked)
+        if (lockStateChanged || (now - lastNotificationUpdateMs >= 30_000L)) {
             lastNotificationUpdateMs = now
+            lastNotifLockedState = stabilized.isRealtimeLocked
             val speedInt = stabilized.speedKmh.toInt()
             val accInt = stabilized.accuracyMeters.toInt().coerceAtLeast(1)
             val lockText = if (stabilized.isRealtimeLocked) {
@@ -270,6 +302,10 @@ class GpsTrackingService : Service(), LocationListener {
         } catch (_: Exception) {}
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {}
+        try {
+            gpsWorkerThread?.quitSafely()
+            gpsWorkerThread = null
         } catch (_: Exception) {}
     }
 

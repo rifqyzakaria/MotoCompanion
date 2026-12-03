@@ -56,8 +56,13 @@ class NotificationAnnouncerService : NotificationListenerService() {
         val pkg = sbn.packageName ?: return
 
         // 1. Jika notifikasi berasal dari Honda RoadSync: picu start H-Sync HANYA SEKALI secara asinkron
+        //    Hindari auto-restart jika baru saja terputus dari Bluetooth motor atau notifikasi berstatus standby/terputus
         if (RoadSyncBridge.KNOWN_ROADSYNC_PACKAGES.contains(pkg)) {
-            if (!RoadSyncBridge.isRoadSyncActive) {
+            if (!RoadSyncBridge.isRoadSyncActive &&
+                !RoadSyncBridge.isInBluetoothDisconnectCooldown() &&
+                RoadSyncBridge.isAutoStartEnabled(this) &&
+                !isRoadSyncDisconnectedNotification(sbn.notification)
+            ) {
                 val appCtx = applicationContext
                 mainHandler.post {
                     RoadSyncBridge.startAllServices(appCtx, "Notifikasi RoadSync ($pkg)")
@@ -115,6 +120,19 @@ class NotificationAnnouncerService : NotificationListenerService() {
         if (shouldReadMessage && !isSummaryOrSystemWaNotification(notification)) {
             handleIncomingWhatsAppMessage(sbn)
         }
+    }
+
+    private fun isRoadSyncDisconnectedNotification(notification: Notification?): Boolean {
+        val extras = notification?.extras ?: return false
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+        val combined = "$title $text".lowercase()
+        return combined.contains("terputus") ||
+                combined.contains("disconnected") ||
+                combined.contains("tidak terhubung") ||
+                combined.contains("not connected") ||
+                combined.contains("siap menghubungkan") ||
+                combined.contains("waiting for connection")
     }
 
     private fun isConnectedToHeadunitOrIntercom(): Boolean {

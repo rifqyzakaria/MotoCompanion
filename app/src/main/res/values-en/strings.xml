@@ -22,7 +22,7 @@
     <string name="roadsync_status_ready">Ready for Motorcycle Link</string>
     <string name="roadsync_status_not_installed">Honda RoadSync Not Installed</string>
     <string name="bt_connected">Connected to %1$s</string>
-    <string name="bt_waiting">Waiting for motorcycle or helmet Bluetooth link</string>
+    <string name="bt_waiting">Waiting for motorcycle dashboard Bluetooth link</string>
     <string name="btn_turn_on">Activate</string>
     <string name="btn_turn_off">Stop</string>
     <string name="btn_launch_roadsync">Open RoadSync</string>
@@ -32,6 +32,10 @@
     <string name="toast_auto_start_off">Auto-start disabled</string>
     <string name="toast_companion_active">H-Sync active for your ride</string>
     <string name="toast_companion_stopped">H-Sync stopped</string>
+    <string name="toast_dashboard_bt_required">Connect to motorcycle dashboard Bluetooth first to activate H-Sync</string>
+    <string name="toast_dashboard_connected">Connected to %1$s dashboard. H-Sync active.</string>
+    <string name="toast_dashboard_disconnected">Disconnected from %1$s. H-Sync stopped automatically.</string>
+    <string name="toast_bt_off_disconnected">Bluetooth turned off. H-Sync stopped automatically.</string>
 
     <!-- Cockpit Peak & Music Control Section -->
     <string name="section_cockpit_peak">RIDER COCKPIT &amp; MEDIA BRIDGE</string>
@@ -74,6 +78,10 @@
     <string name="wa_call_banner_title">Incoming WhatsApp Call</string>
     <string name="toggle_gps_stabilizer">Cooperative Live GPS &amp; Route Lock</string>
     <string name="toggle_gps_stabilizer_sub">Maintains background satellite lock for timely turn-by-turn guidance</string>
+    <string name="toggle_nav_compact">Compact Dashboard Turn Prompts (TFT)</string>
+    <string name="toggle_nav_compact_sub">Shortens Google Maps directions on TFT into crisp street prompts (e.g. ke Jln. H. Nawi)</string>
+    <string name="toast_nav_compact_on">Compact TFT turn prompts enabled</string>
+    <string name="toast_nav_compact_off">Compact TFT turn prompts disabled</string>
     <string name="gps_notif_title">H-Sync Live GPS</string>
     <string name="gps_notif_locking">Acquiring GPS satellite lock for headunit navigation...</string>
     <string name="gps_notif_locked_format">GPS Locked (±%2$dm) · %1$d km/h · %3$s</string>

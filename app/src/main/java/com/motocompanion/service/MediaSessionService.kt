@@ -34,6 +34,7 @@ import com.motocompanion.model.Song
 import com.motocompanion.ui.MainActivity
 import com.motocompanion.ui.MusicActivity
 import com.motocompanion.util.MediaControlDispatcher
+import com.motocompanion.util.NavigationDirectionFormatter
 import com.motocompanion.util.RoadSyncBridge
 
 open class MediaSessionService : MediaBrowserServiceCompat() {
@@ -75,10 +76,28 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
             private set
 
         @Volatile
+        var activeNavInstruction: NavigationDirectionFormatter.CompactNavInstruction? = null
+            private set
+
+        @Volatile
         private var activeInstance: MediaSessionService? = null
 
         fun setIncomingWhatsAppCaller(callerName: String?) {
             activeIncomingCallerName = callerName
+            activeInstance?.let { instance ->
+                instance.syncHandler.post {
+                    instance.pushPriorityOverlayOrMusic()
+                }
+            }
+        }
+
+        fun setNavigationInstruction(nav: NavigationDirectionFormatter.CompactNavInstruction?) {
+            activeNavInstruction = nav
+            activeInstance?.let { instance ->
+                instance.syncHandler.post {
+                    instance.pushPriorityOverlayOrMusic()
+                }
+            }
         }
 
         /**
@@ -143,10 +162,7 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
     private val syncRunnable = object : Runnable {
         override fun run() {
             if (::mediaSession.isInitialized && mediaSession.isActive) {
-                val selectedPkg = MediaControlDispatcher.getSelectedPackage(this@MediaSessionService)
-                if (selectedPkg != MediaControlDispatcher.INTERNAL_PACKAGE_ID) {
-                    syncExternalPlayer()
-                }
+                pushPriorityOverlayOrMusic()
             }
             syncHandler.postDelayed(this, 2000L)
         }
@@ -613,8 +629,10 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action != ACTION_STOP_SERVICE && (RoadSyncBridge.isAndroidAutoConnected(this) || !RoadSyncBridge.isMusicPlayerEnabled(this))) {
-            Log.w(tag, "Service musik dipanggil namun sedang dinonaktifkan atau Android Auto terhubung di mobil. Menghentikan service.")
+        val isStop = intent?.action == ACTION_STOP_SERVICE
+        val isDashboardActive = RoadSyncBridge.isRoadSyncActive || RoadSyncBridge.getConnectedDashboardName(this) != null
+        if (!isStop && (RoadSyncBridge.isAndroidAutoConnected(this) || !RoadSyncBridge.isMusicPlayerEnabled(this) || !isDashboardActive)) {
+            Log.w(tag, "Service musik dipanggil namun dashboard tidak terhubung / dinonaktifkan / Android Auto aktif. Menghentikan service.")
             handleStopService()
             return START_NOT_STICKY
         }
@@ -822,14 +840,41 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
         broadcastSpotifyState(title, artist, selectedName, false, duration, position)
     }
 
-    fun syncExternalPlayer() {
+    /**
+     * Mendorong informasi prioritas ke layar TFT motor:
+     * 1. Panggilan Masuk WhatsApp (Nama Kontak tersimpan, bukan nomor HP)
+     * 2. Instruksi Turn-by-Turn ringkas Google Maps ("↰ ke Jln. H. Nawi")
+     * 3. Judul lagu pemutar eksternal / internal
+     */
+    fun pushPriorityOverlayOrMusic() {
+        if (!::mediaSession.isInitialized) return
+        val selectedPkg = MediaControlDispatcher.getSelectedPackage(this)
+        if (renderActiveOverlayToTft()) {
+            return
+        }
+        if (selectedPkg != MediaControlDispatcher.INTERNAL_PACKAGE_ID) {
+            syncExternalPlayer()
+        } else {
+            val song = currentSong
+            if (song != null && (lastSyncedTitle != song.title || lastSyncedArtist != song.artist)) {
+                lastSyncedTitle = song.title
+                lastSyncedArtist = song.artist
+                updateMetadata(song)
+                updateForegroundNotification(song.title, song.artist, isPlaying)
+                broadcastSpotifyState(song.title, song.artist, "H-Sync", isPlaying, song.durationMs, mediaPlayer?.currentPosition?.toLong() ?: 0L)
+            }
+        }
+    }
+
+    private fun renderActiveOverlayToTft(): Boolean {
         val incomingCaller = activeIncomingCallerName
         if (!incomingCaller.isNullOrBlank()) {
-            val callTitle = "📞 $incomingCaller"
+            val callTitle = incomingCaller.trim()
             val callSubtitle = getString(R.string.wa_call_banner_title)
             if (callTitle != lastSyncedTitle || callSubtitle != lastSyncedArtist) {
                 lastSyncedTitle = callTitle
                 lastSyncedArtist = callSubtitle
+                lastSyncedState = PlaybackStateCompat.STATE_PLAYING
                 val callMeta = MediaMetadataCompat.Builder()
                     .putString(MediaMetadataCompat.METADATA_KEY_MEDIA_ID, MEDIA_ITEM_STREAM_ID)
                     .putString(MediaMetadataCompat.METADATA_KEY_TITLE, callTitle)
@@ -840,8 +885,42 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
                     .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, 60000L)
                     .build()
                 mediaSession.setMetadata(callMeta)
+                updatePlaybackState(PlaybackStateCompat.STATE_PLAYING)
+                updateForegroundNotification(callTitle, callSubtitle, true)
                 broadcastSpotifyState(callTitle, callSubtitle, "WhatsApp", true, 60000L, 0L)
             }
+            return true
+        }
+
+        val nav = activeNavInstruction
+        if (nav != null && RoadSyncBridge.isNavCompactEnabled(this)) {
+            val navTitle = nav.displayTitle
+            val navSubtitle = nav.displaySubtitle
+            if (navTitle != lastSyncedTitle || navSubtitle != lastSyncedArtist) {
+                lastSyncedTitle = navTitle
+                lastSyncedArtist = navSubtitle
+                val navMeta = MediaMetadataCompat.Builder()
+                    .putString(MediaMetadataCompat.METADATA_KEY_MEDIA_ID, MEDIA_ITEM_STREAM_ID)
+                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, navTitle)
+                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, navSubtitle)
+                    .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, "Google Maps")
+                    .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, navTitle)
+                    .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, navSubtitle)
+                    .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, 180000L)
+                    .build()
+                mediaSession.setMetadata(navMeta)
+                val isAudioPlaying = (lastSyncedState == PlaybackStateCompat.STATE_PLAYING)
+                updateForegroundNotification(navTitle, navSubtitle, isAudioPlaying)
+                broadcastSpotifyState(navTitle, navSubtitle, "Google Maps", isAudioPlaying, 180000L, 0L)
+            }
+            return true
+        }
+
+        return false
+    }
+
+    fun syncExternalPlayer() {
+        if (renderActiveOverlayToTft()) {
             return
         }
 
@@ -911,7 +990,12 @@ open class MediaSessionService : MediaBrowserServiceCompat() {
             mediaSession.isActive = true
         }
         if (RoadSyncBridge.KNOWN_ROADSYNC_PACKAGES.contains(clientPackageName)) {
-            RoadSyncBridge.startAllServices(this, "MediaBrowser RoadSync ($clientPackageName)")
+            RoadSyncBridge.learnDashboardFromActiveConnections(this)
+            if (RoadSyncBridge.getConnectedDashboardName(this) != null) {
+                RoadSyncBridge.startAllServices(this, "MediaBrowser RoadSync ($clientPackageName)")
+            } else {
+                Log.w(tag, "MediaBrowser RoadSync ($clientPackageName) tanpa koneksi Bluetooth dashboard; H-Sync tetap siaga.")
+            }
         }
         val selectedPkg = MediaControlDispatcher.getSelectedPackage(this)
         if (selectedPkg != MediaControlDispatcher.INTERNAL_PACKAGE_ID) {

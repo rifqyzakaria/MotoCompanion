@@ -74,22 +74,30 @@ class MainActivity : AppCompatActivity() {
 
         AppUpdateManager.checkForUpdates(this, showUpToDateToast = false)
 
-        val isBikeConnected = RoadSyncBridge.getConnectedDeviceName(this) != null
-        if (isBikeConnected) {
-            RoadSyncBridge.startAllServices(this, "MainActivity OnCreate with Connected Bike")
+        val isDashboardConnected = RoadSyncBridge.getConnectedDashboardName(this) != null
+        if (isDashboardConnected && RoadSyncBridge.isAutoStartEnabled(this)) {
+            RoadSyncBridge.startAllServices(this, "MainActivity OnCreate with Connected Dashboard")
+        } else if (!isDashboardConnected && (RoadSyncBridge.isRoadSyncActive || RoadSyncBridge.isCompanionActive(this))) {
+            RoadSyncBridge.stopAllServices(this, "MainActivity OnCreate without Dashboard")
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        val isBikeConnected = RoadSyncBridge.getConnectedDeviceName(this) != null
-        if (!isBikeConnected && !RoadSyncBridge.isRoadSyncActive) {
-            RoadSyncBridge.stopAllServices(this, "MainActivity Closed with No Bike")
+        val isDashboardConnected = RoadSyncBridge.getConnectedDashboardName(this) != null
+        if (!isDashboardConnected) {
+            RoadSyncBridge.stopAllServices(this, "MainActivity Closed with No Dashboard")
         }
     }
 
     override fun onResume() {
         super.onResume()
+        if ((RoadSyncBridge.isRoadSyncActive || RoadSyncBridge.isCompanionActive(this)) &&
+            RoadSyncBridge.probeDashboardLink(this) == false
+        ) {
+            RoadSyncBridge.clearConnectedTargetDevices()
+            RoadSyncBridge.disconnectPlayerOnBluetoothLost(this, "Dashboard Bluetooth terputus")
+        }
         updatePermissionStatuses()
         updateActivePlayerName()
         updateRoadSyncUi()
@@ -127,7 +135,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         updatePermissionStatuses()
-        if (RoadSyncBridge.isRoadSyncActive || RoadSyncBridge.getConnectedDeviceName(this) != null) {
+        if (RoadSyncBridge.isRoadSyncActive || RoadSyncBridge.getConnectedDashboardName(this) != null) {
             if (hasLocationPermission() && RoadSyncBridge.isGpsRealtimeEnabled(this)) {
                 RoadSyncBridge.startGpsService(this)
             }
@@ -406,6 +414,15 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        binding.switchNavCompact.setOnCheckedChangeListener { _, isChecked ->
+            RoadSyncBridge.setNavCompactEnabled(this, isChecked)
+            Toast.makeText(
+                this,
+                if (isChecked) getString(R.string.toast_nav_compact_on) else getString(R.string.toast_nav_compact_off),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
         binding.btnTestVoice.setOnClickListener {
             val voiceText = getString(R.string.tts_test_intercom)
             App.instance.ttsManager.speak(voiceText, isPriority = true)
@@ -420,7 +437,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnOpenHud.setOnClickListener {
             if (hasLocationPermission()) {
-                RoadSyncBridge.startGpsService(this)
+                RoadSyncBridge.startGpsService(this, allowManualHud = true)
                 startActivity(Intent(this, HudActivity::class.java))
             } else {
                 requestLocationPermission()
@@ -562,8 +579,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleCompanionMode() {
-        val currentlyActive = RoadSyncBridge.isCompanionActive(this)
+        val currentlyActive = RoadSyncBridge.isCompanionActive(this) || RoadSyncBridge.isRoadSyncActive
         if (!currentlyActive) {
+            if (RoadSyncBridge.getConnectedDashboardName(this) == null) {
+                Toast.makeText(this, getString(R.string.toast_dashboard_bt_required), Toast.LENGTH_SHORT).show()
+                updateRoadSyncUi()
+                return
+            }
             RoadSyncBridge.startAllServices(this, "Manual Toggle")
             Toast.makeText(this, getString(R.string.toast_companion_active), Toast.LENGTH_SHORT).show()
         } else {
@@ -585,7 +607,7 @@ class MainActivity : AppCompatActivity() {
         val isAndroidAuto = RoadSyncBridge.isAndroidAutoConnected(this)
         val isInstalled = RoadSyncBridge.isRoadSyncInstalled(this)
         val isCompanionActive = RoadSyncBridge.isCompanionActive(this) || RoadSyncBridge.isRoadSyncActive
-        val connectedDevice = RoadSyncBridge.getConnectedDeviceName(this)
+        val connectedDevice = RoadSyncBridge.getConnectedDashboardName(this)
 
         if (isAndroidAuto) {
             binding.tvRoadSyncStatus.text = getString(R.string.status_android_auto_active)
@@ -645,6 +667,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.switchAutoStartCompanion.isChecked = RoadSyncBridge.isAutoStartEnabled(this)
         binding.switchAutoVolume20.isChecked = RoadSyncBridge.isAutoVolume20Enabled(this)
+        binding.switchNavCompact.isChecked = RoadSyncBridge.isNavCompactEnabled(this)
     }
 
     private fun updateActivePlayerName() {
@@ -687,6 +710,7 @@ class MainActivity : AppCompatActivity() {
         binding.switchWaMessages.isChecked = prefs.getBoolean(NotificationAnnouncerService.KEY_ANNOUNCE_MESSAGES, false)
         binding.switchAutoVolume20.isChecked = RoadSyncBridge.isAutoVolume20Enabled(this)
         binding.switchGpsStabilizer.isChecked = RoadSyncBridge.isGpsRealtimeEnabled(this)
+        binding.switchNavCompact.isChecked = RoadSyncBridge.isNavCompactEnabled(this)
     }
 
     private fun applyPermissionRowState(

@@ -22,7 +22,7 @@
     <string name="roadsync_status_ready">Siap Terhubung ke Motor</string>
     <string name="roadsync_status_not_installed">Honda RoadSync Belum Terpasang</string>
     <string name="bt_connected">Terhubung ke %1$s</string>
-    <string name="bt_waiting">Menunggu koneksi Bluetooth motor atau intercom</string>
+    <string name="bt_waiting">Menunggu koneksi Bluetooth dashboard motor</string>
     <string name="btn_turn_on">Aktifkan</string>
     <string name="btn_turn_off">Hentikan</string>
     <string name="btn_launch_roadsync">Buka RoadSync</string>
@@ -32,6 +32,10 @@
     <string name="toast_auto_start_off">Auto-start dinonaktifkan</string>
     <string name="toast_companion_active">H-Sync aktif mendampingi perjalanan</string>
     <string name="toast_companion_stopped">H-Sync dihentikan</string>
+    <string name="toast_dashboard_bt_required">Hubungkan Bluetooth dashboard motor terlebih dahulu agar H-Sync aktif</string>
+    <string name="toast_dashboard_connected">Terhubung ke dashboard %1$s. H-Sync aktif.</string>
+    <string name="toast_dashboard_disconnected">Terputus dari %1$s. H-Sync dihentikan otomatis.</string>
+    <string name="toast_bt_off_disconnected">Bluetooth dimatikan. H-Sync dihentikan otomatis.</string>
 
     <!-- Cockpit Peak & Music Control Section -->
     <string name="section_cockpit_peak">KOKPIT BERKENDARA &amp; JEMBATAN MEDIA</string>
@@ -74,6 +78,10 @@
     <string name="wa_call_banner_title">Panggilan Masuk WhatsApp</string>
     <string name="toggle_gps_stabilizer">GPS Kooperatif &amp; Penstabil Rute</string>
     <string name="toggle_gps_stabilizer_sub">Menjaga penguncian sinyal Maps di latar belakang agar instruksi belokan presisi</string>
+    <string name="toggle_nav_compact">Ringkas Arah Belokan Dashboard (TFT)</string>
+    <string name="toggle_nav_compact_sub">Menyingkat petunjuk Maps di dashboard menjadi format padat (cth. ke Jln. H. Nawi)</string>
+    <string name="toast_nav_compact_on">Format arah belokan ringkas TFT diaktifkan</string>
+    <string name="toast_nav_compact_off">Format arah belokan ringkas TFT dinonaktifkan</string>
     <string name="gps_notif_title">H-Sync GPS Aktif</string>
     <string name="gps_notif_locking">Mengunci satelit GPS untuk navigasi headunit...</string>
     <string name="gps_notif_locked_format">GPS Terkunci (±%2$dm) · %1$d km/j · %3$s</string>

@@ -11,8 +11,14 @@ import android.content.Intent
 import android.os.Build
 import android.util.Log
 import android.widget.Toast
+import com.motocompanion.R
 import com.motocompanion.util.RoadSyncBridge
 
+/**
+ * Mengikat siklus hidup H-Sync SEPENUHNYA pada koneksi Bluetooth dashboard motor.
+ * - H-Sync HANYA menyala saat Bluetooth dashboard motor terhubung (bukan saat intercom/earbuds saja).
+ * - Saat Bluetooth dashboard terputus atau Bluetooth HP dimatikan, pemutar & H-Sync langsung berhenti otomatis.
+ */
 class BluetoothConnectionReceiver : BroadcastReceiver() {
 
     private val tag = "MotoBtReceiver"
@@ -37,7 +43,7 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
                 val wasActive = RoadSyncBridge.isRoadSyncActive || RoadSyncBridge.isCompanionActive(context)
                 RoadSyncBridge.disconnectPlayerOnBluetoothLost(context, "Bluetooth HP dimatikan")
                 if (wasActive) {
-                    showDisconnectToastDebounced(context, "🏍️ Bluetooth dimatikan. Pemutar musik & H-Sync terputus otomatis.")
+                    showDisconnectToastDebounced(context, context.getString(R.string.toast_bt_off_disconnected))
                 }
             }
             return
@@ -51,49 +57,61 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
         }
 
         val deviceName = try { device?.name ?: "" } catch (_: SecurityException) { "" }
-        val isBikeDashboard = RoadSyncBridge.isBikeDashboardDeviceName(deviceName)
-        val isTargetDevice = RoadSyncBridge.isTargetDeviceName(deviceName)
+        val isBikeDashboard = RoadSyncBridge.isDashboardDevice(context, deviceName)
+        val isIntercom = RoadSyncBridge.isIntercomDeviceName(deviceName)
 
         when (action) {
             BluetoothDevice.ACTION_ACL_CONNECTED -> {
-                Log.i(tag, "Bluetooth ACL connected: $deviceName (isTarget=$isTargetDevice, isBike=$isBikeDashboard)")
+                Log.i(tag, "Bluetooth ACL connected: $deviceName (isBikeDashboard=$isBikeDashboard, isIntercom=$isIntercom)")
 
                 if (RoadSyncBridge.isAndroidAutoConnected(context)) {
-                    Log.i(tag, "🚗 Android Auto / Mobil aktif. H-Sync tidak dijalankan.")
+                    Log.i(tag, "Android Auto aktif -> H-Sync tidak dijalankan.")
                     RoadSyncBridge.stopAllServices(context, "Android Auto aktif")
                     return
                 }
 
-                if (isTargetDevice) {
+                // ATURAN UTAMA: H-Sync HANYA menyala ketika Bluetooth DASHBOARD motor terhubung!
+                if (isBikeDashboard) {
                     RoadSyncBridge.onBluetoothDeviceConnected(deviceName)
                     if (RoadSyncBridge.isAutoStartEnabled(context)) {
-                        RoadSyncBridge.startAllServices(context, "Bluetooth Headunit $deviceName")
-
+                        RoadSyncBridge.startAllServices(context, "Bluetooth Dashboard $deviceName")
                         Toast.makeText(
                             context,
-                            "🏍️ Terhubung ke $deviceName! Volume 20% & GPS Realtime aktif.",
-                            Toast.LENGTH_LONG
+                            context.getString(R.string.toast_dashboard_connected, deviceName),
+                            Toast.LENGTH_SHORT
                         ).show()
                     }
+                } else if (isIntercom && (RoadSyncBridge.isRoadSyncActive || RoadSyncBridge.getConnectedDashboardName(context) != null)) {
+                    // Intercom tersambung saat dashboard motor sudah aktif -> terapkan volume aman 20%
+                    RoadSyncBridge.applyHeadunitMusicVolume(context)
                 }
             }
 
             BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
             BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
                 val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED)
-                if (state == BluetoothProfile.STATE_CONNECTED && isTargetDevice && !RoadSyncBridge.isAndroidAutoConnected(context)) {
-                    if (action == BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED) {
-                        Log.i(tag, "Bluetooth A2DP audio route aktif untuk $deviceName -> Menerapkan volume 20%")
+                if (state == BluetoothProfile.STATE_CONNECTED && !RoadSyncBridge.isAndroidAutoConnected(context)) {
+                    if (isBikeDashboard) {
                         RoadSyncBridge.onBluetoothDeviceConnected(deviceName)
-                        RoadSyncBridge.applyHeadunitMusicVolume(context)
+                        if (RoadSyncBridge.isAutoStartEnabled(context)) {
+                            RoadSyncBridge.startAllServices(context, "Bluetooth Profile Dashboard $deviceName")
+                        }
+                        if (action == BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED) {
+                            RoadSyncBridge.applyHeadunitMusicVolume(context)
+                        }
+                    } else if (isIntercom && action == BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED) {
+                        // Hanya atur volume jika dashboard motor sedang aktif; JANGAN nyalakan H-Sync dari intercom saja
+                        if (RoadSyncBridge.isRoadSyncActive || RoadSyncBridge.getConnectedDashboardName(context) != null) {
+                            RoadSyncBridge.applyHeadunitMusicVolume(context)
+                        }
                     }
                 } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
-                    handleDeviceDisconnected(context, deviceName, isBikeDashboard, isTargetDevice, action)
+                    handleDeviceDisconnected(context, deviceName, isBikeDashboard, isIntercom, action)
                 }
             }
 
             BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
-                handleDeviceDisconnected(context, deviceName, isBikeDashboard, isTargetDevice, action)
+                handleDeviceDisconnected(context, deviceName, isBikeDashboard, isIntercom, action)
             }
         }
     }
@@ -102,31 +120,30 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
         context: Context,
         deviceName: String,
         isBikeDashboard: Boolean,
-        isTargetDevice: Boolean,
+        isIntercom: Boolean,
         sourceAction: String
     ) {
-        Log.i(tag, "Bluetooth disconnected ($sourceAction): $deviceName (isBike=$isBikeDashboard, isTarget=$isTargetDevice)")
+        Log.i(tag, "Bluetooth disconnected ($sourceAction): $deviceName (isBikeDashboard=$isBikeDashboard, isIntercom=$isIntercom)")
 
         if (isBikeDashboard) {
-            // Dashboard motor terputus dari HP -> LANGSUNG putus/jeda pemutar & matikan H-Sync
-            // meskipun intercom helm masih menyala di telinga pengendara.
             RoadSyncBridge.onBluetoothDeviceDisconnected(deviceName)
             RoadSyncBridge.disconnectPlayerOnBluetoothLost(context, "Dashboard motor $deviceName terputus ($sourceAction)")
             showDisconnectToastDebounced(
                 context,
-                "🏍️ Terputus dari $deviceName. Pemutar musik & H-Sync dinonaktifkan otomatis."
+                context.getString(R.string.toast_dashboard_disconnected, deviceName)
             )
             return
         }
 
-        if (isTargetDevice) {
+        // Pengaman tambahan: jika perangkat non-intercom terputus saat H-Sync aktif, verifikasi ulang link dashboard
+        if (!isIntercom && (RoadSyncBridge.isRoadSyncActive || RoadSyncBridge.isCompanionActive(context))) {
             RoadSyncBridge.onBluetoothDeviceDisconnected(deviceName)
-            // Jika tidak ada perangkat motor/helm target lain yang masih terhubung, putus pemutar & matikan H-Sync
-            if (RoadSyncBridge.getConnectedDeviceName(context, excludeDeviceName = deviceName) == null) {
-                RoadSyncBridge.disconnectPlayerOnBluetoothLost(context, "Bluetooth $deviceName terputus ($sourceAction)")
+            if (RoadSyncBridge.probeDashboardLink(context) == false) {
+                RoadSyncBridge.clearConnectedTargetDevices()
+                RoadSyncBridge.disconnectPlayerOnBluetoothLost(context, "Link dashboard hilang setelah $deviceName terputus")
                 showDisconnectToastDebounced(
                     context,
-                    "🏍️ Terputus dari $deviceName. Pemutar musik & H-Sync dinonaktifkan otomatis."
+                    context.getString(R.string.toast_dashboard_disconnected, deviceName.ifBlank { "Dashboard" })
                 )
             }
         }

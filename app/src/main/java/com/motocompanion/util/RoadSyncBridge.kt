@@ -1,6 +1,7 @@
 package com.motocompanion.util
 
 import android.Manifest
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
@@ -39,6 +40,17 @@ object RoadSyncBridge {
     const val KEY_MUSIC_PLAYER_ENABLED = "key_music_player_bridge_enabled"
     const val KEY_AUTO_VOLUME_20 = "key_auto_music_volume_20_percent"
     const val KEY_GPS_REALTIME_ENABLED = "key_gps_realtime_maps_enabled"
+    const val KEY_NAV_COMPACT = "key_nav_compact_tft"
+    private const val KEY_LEARNED_DASHBOARDS = "key_learned_dashboard_names"
+
+    private const val DASHBOARD_WATCHDOG_INTERVAL_MS = 15_000L
+    private const val DASHBOARD_WATCHDOG_MAX_MISSES = 2
+
+    @Volatile
+    private var learnedDashboardNames: Set<String>? = null
+    @Volatile
+    private var watchdogMissCount = 0
+    private var watchdogRunnable: Runnable? = null
 
     const val ACTION_ROADSYNC_STATE_CHANGED = "com.motocompanion.ROADSYNC_STATE_CHANGED"
     const val ACTION_CAR_CONNECTION_UPDATED = "androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"
@@ -156,7 +168,7 @@ object RoadSyncBridge {
                 MediaSessionService.sharedMediaSession?.isActive = false
             } catch (_: Exception) {}
         } else {
-            if (isCompanionActive(context) || isRoadSyncActive || getConnectedDeviceName(context) != null) {
+            if (isCompanionActive(context) || isRoadSyncActive || getConnectedDashboardName(context) != null) {
                 startMediaService(context)
             }
         }
@@ -170,7 +182,7 @@ object RoadSyncBridge {
     fun setAutoVolume20Enabled(context: Context, enabled: Boolean) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(KEY_AUTO_VOLUME_20, enabled).apply()
-        if (enabled && (isRoadSyncActive || getConnectedDeviceName(context) != null)) {
+        if (enabled && (isRoadSyncActive || getConnectedDashboardName(context) != null)) {
             hasAppliedSessionVolume = false
             applyHeadunitMusicVolume(context, forceApply = true)
         }
@@ -184,12 +196,25 @@ object RoadSyncBridge {
     fun setGpsRealtimeEnabled(context: Context, enabled: Boolean) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(KEY_GPS_REALTIME_ENABLED, enabled).apply()
-        if (enabled && (isRoadSyncActive || isCompanionActive(context) || getConnectedDeviceName(context) != null)) {
+        if (enabled && (isRoadSyncActive || isCompanionActive(context) || getConnectedDashboardName(context) != null)) {
             startGpsService(context)
         } else if (!enabled) {
             try {
                 context.stopService(Intent(context, GpsTrackingService::class.java))
             } catch (_: Exception) {}
+        }
+    }
+
+    fun isNavCompactEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_NAV_COMPACT, true)
+    }
+
+    fun setNavCompactEnabled(context: Context, enabled: Boolean) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_NAV_COMPACT, enabled).apply()
+        if (!enabled) {
+            MediaSessionService.setNavigationInstruction(null)
         }
     }
 
@@ -240,8 +265,9 @@ object RoadSyncBridge {
         }
     }
 
+    /** Pemanggil wajib sudah memverifikasi bahwa perangkat adalah dashboard motor atau intercom. */
     fun onBluetoothDeviceConnected(deviceName: String) {
-        if (deviceName.isNotBlank() && isTargetDeviceName(deviceName)) {
+        if (deviceName.isNotBlank()) {
             activeConnectedTargetDevices.add(deviceName)
         }
     }
@@ -285,6 +311,82 @@ object RoadSyncBridge {
         return isBikeDashboardDeviceName(name) || isIntercomDeviceName(name)
     }
 
+    private fun learnedNames(context: Context): Set<String> {
+        learnedDashboardNames?.let { return it }
+        val stored = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_LEARNED_DASHBOARDS, emptySet())?.toSet() ?: emptySet()
+        learnedDashboardNames = stored
+        return stored
+    }
+
+    /**
+     * Dashboard / TFT motor: cocok pola nama Honda ATAU pernah dipelajari otomatis saat sesi RoadSync aktif.
+     * Intercom helm TIDAK pernah dianggap dashboard.
+     */
+    fun isDashboardDevice(context: Context, name: String?): Boolean {
+        if (name.isNullOrBlank()) return false
+        if (isIntercomDeviceName(name)) return false
+        return isBikeDashboardDeviceName(name) || learnedNames(context).any { it.equals(name, ignoreCase = true) }
+    }
+
+    private fun safeName(device: BluetoothDevice): String {
+        return try { device.name ?: "" } catch (_: SecurityException) { "" }
+    }
+
+    private fun isNonDashboardHardware(device: BluetoothDevice, name: String): Boolean {
+        val lower = name.lowercase()
+        if (listOf("watch", "band", "buds", "airpods", "tws", "earphone", "speaker", "keyboard", "mouse", "car")
+                .any { lower.contains(it) }
+        ) return true
+        return try {
+            when (device.bluetoothClass?.majorDeviceClass) {
+                BluetoothClass.Device.Major.WEARABLE,
+                BluetoothClass.Device.Major.PHONE,
+                BluetoothClass.Device.Major.COMPUTER,
+                BluetoothClass.Device.Major.HEALTH,
+                BluetoothClass.Device.Major.PERIPHERAL,
+                BluetoothClass.Device.Major.IMAGING -> true
+                else -> false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Dipanggil ketika Honda RoadSync melaporkan sesi terhubung. Jika nama dashboard motor tidak dikenali
+     * oleh pola bawaan, perangkat Bluetooth non-intercom yang SATU-SATUNYA aktif saat itu dipelajari
+     * sebagai dashboard agar sesi berikutnya langsung dikenali.
+     */
+    fun learnDashboardFromActiveConnections(context: Context): String? {
+        if (getConnectedDashboardName(context) != null) return null
+        return try {
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return null
+            val adapter = bm.adapter ?: return null
+            if (!adapter.isEnabled) return null
+            val bonded = try { adapter.bondedDevices } catch (_: SecurityException) { null } ?: return null
+            val candidates = bonded.filter { device ->
+                val name = safeName(device)
+                name.isNotBlank() &&
+                        !isIntercomDeviceName(name) &&
+                        !isNonDashboardHardware(device, name) &&
+                        queryIsConnected(device) == true
+            }
+            if (candidates.size != 1) return null
+            val name = safeName(candidates[0])
+            val updated = learnedNames(context) + name
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putStringSet(KEY_LEARNED_DASHBOARDS, updated).apply()
+            learnedDashboardNames = updated
+            activeConnectedTargetDevices.add(name)
+            Log.i(TAG, "Dashboard motor dipelajari dari sesi RoadSync: $name")
+            name
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal mempelajari dashboard: ${e.message}")
+            null
+        }
+    }
+
     fun isAutoStartEnabled(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return prefs.getBoolean(KEY_AUTO_START_BT, true)
@@ -318,6 +420,16 @@ object RoadSyncBridge {
             return
         }
 
+        // ATURAN UTAMA: H-Sync hanya berjalan selama Bluetooth dashboard motor terhubung.
+        val dashboardName = getConnectedDashboardName(context)
+        if (dashboardName == null) {
+            Log.w(TAG, "Dashboard motor tidak terhubung ($triggerSource). H-Sync tidak dijalankan.")
+            if (isRoadSyncActive || isCompanionActive(context)) {
+                stopAllServices(context, "Dashboard motor tidak terhubung")
+            }
+            return
+        }
+
         val wasAlreadyActive = isRoadSyncActive
         isRoadSyncActive = true
         setCompanionActive(context, true)
@@ -327,8 +439,13 @@ object RoadSyncBridge {
             if (isGpsRealtimeEnabled(context) && !GpsTrackingService.isServiceRunning) {
                 startGpsService(context)
             }
+            if (watchdogRunnable == null) {
+                startDashboardWatchdog(context)
+            }
             return
         }
+
+        startDashboardWatchdog(context)
 
         Log.i(TAG, "🟢 Memulai sesi baru H-Sync (Trigger: $triggerSource)")
         sessionConnectTimestampMs = System.currentTimeMillis()
@@ -347,7 +464,7 @@ object RoadSyncBridge {
         context.sendBroadcast(broadcast)
     }
 
-    fun startGpsService(context: Context, boostNavigation: Boolean = false) {
+    fun startGpsService(context: Context, boostNavigation: Boolean = false, allowManualHud: Boolean = false) {
         if (GpsTrackingService.isServiceRunning) return
 
         val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -356,7 +473,9 @@ object RoadSyncBridge {
             return
         }
 
-        val gpsIntent = Intent(context, GpsTrackingService::class.java)
+        val gpsIntent = Intent(context, GpsTrackingService::class.java).apply {
+            putExtra(GpsTrackingService.EXTRA_ALLOW_HUD, allowManualHud)
+        }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ContextCompat.startForegroundService(context, gpsIntent)
@@ -405,8 +524,73 @@ object RoadSyncBridge {
         stopAllServices(context, triggerSource)
     }
 
+    /**
+     * Watchdog ringan (tiap 15 detik, main thread, tanpa I/O berat) yang memastikan H-Sync ikut berhenti
+     * bila broadcast ACL_DISCONNECTED terlewat (mis. aplikasi sempat dibekukan sistem).
+     * Hanya mematikan setelah 2x pemeriksaan berturut-turut memastikan dashboard benar-benar terputus.
+     */
+    private fun startDashboardWatchdog(context: Context) {
+        val appCtx = context.applicationContext
+        stopDashboardWatchdog()
+        watchdogMissCount = 0
+        val runnable = object : Runnable {
+            override fun run() {
+                if (!isRoadSyncActive) {
+                    watchdogRunnable = null
+                    return
+                }
+                val linked = probeDashboardLink(appCtx)
+                watchdogMissCount = if (linked == false) watchdogMissCount + 1 else 0
+                if (watchdogMissCount >= DASHBOARD_WATCHDOG_MAX_MISSES) {
+                    watchdogRunnable = null
+                    clearConnectedTargetDevices()
+                    disconnectPlayerOnBluetoothLost(appCtx, "Watchdog: dashboard motor tidak lagi terhubung")
+                    return
+                }
+                mainHandler.postDelayed(this, DASHBOARD_WATCHDOG_INTERVAL_MS)
+            }
+        }
+        watchdogRunnable = runnable
+        mainHandler.postDelayed(runnable, DASHBOARD_WATCHDOG_INTERVAL_MS)
+    }
+
+    private fun stopDashboardWatchdog() {
+        watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        watchdogRunnable = null
+        watchdogMissCount = 0
+    }
+
+    /**
+     * Pemeriksaan segar status link dashboard.
+     * @return true = terhubung, false = pasti terputus, null = tidak dapat dipastikan (jangan matikan).
+     */
+    fun probeDashboardLink(context: Context): Boolean? {
+        return try {
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return null
+            val adapter = bm.adapter ?: return null
+            if (!adapter.isEnabled) return false
+            val bonded = try { adapter.bondedDevices } catch (_: SecurityException) { null } ?: return null
+            val dashboards = bonded.filter { isDashboardDevice(context, safeName(it)) }
+            var determinate = dashboards.isNotEmpty()
+            for (device in dashboards) {
+                when (queryIsConnected(device)) {
+                    true -> return true
+                    null -> determinate = false
+                    false -> {}
+                }
+            }
+            val gatt = try { bm.getConnectedDevices(BluetoothProfile.GATT) } catch (_: Exception) { emptyList() }
+            if (gatt.any { isDashboardDevice(context, safeName(it)) }) return true
+            if (determinate) false else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun stopAllServices(context: Context, triggerSource: String = "") {
         Log.i(TAG, "🔴 Mematikan H-Sync secara otomatis (Trigger: $triggerSource)")
+        stopDashboardWatchdog()
+        MediaSessionService.setNavigationInstruction(null)
         isRoadSyncActive = false
         hasAppliedSessionVolume = false
         sessionConnectTimestampMs = 0L
@@ -485,10 +669,26 @@ object RoadSyncBridge {
         }
     }
 
+    /** Dashboard motor ATAU intercom helm (dipakai untuk volume & audio). */
     fun getConnectedDeviceName(context: Context, excludeDeviceName: String? = null): String? {
+        return findConnectedDevice(context, excludeDeviceName) { name ->
+            isDashboardDevice(context, name) || isIntercomDeviceName(name)
+        }
+    }
+
+    /** Khusus dashboard / TFT motor. Inilah satu-satunya syarat H-Sync boleh berjalan. */
+    fun getConnectedDashboardName(context: Context, excludeDeviceName: String? = null): String? {
+        return findConnectedDevice(context, excludeDeviceName) { name -> isDashboardDevice(context, name) }
+    }
+
+    private fun findConnectedDevice(
+        context: Context,
+        excludeDeviceName: String?,
+        predicate: (String) -> Boolean
+    ): String? {
         val excluded = excludeDeviceName?.trim()
         val cached = activeConnectedTargetDevices.firstOrNull { name ->
-            excluded.isNullOrBlank() || !name.equals(excluded, ignoreCase = true)
+            predicate(name) && (excluded.isNullOrBlank() || !name.equals(excluded, ignoreCase = true))
         }
         if (cached != null) {
             return cached
@@ -509,7 +709,7 @@ object RoadSyncBridge {
             bondedDevices?.forEach { device ->
                 val name = try { device.name ?: "" } catch (_: SecurityException) { "" }
                 if (excluded != null && name.equals(excluded, ignoreCase = true)) return@forEach
-                if (isTargetDeviceName(name) && isBluetoothDeviceActuallyConnected(device)) {
+                if (predicate(name) && isBluetoothDeviceActuallyConnected(device)) {
                     activeConnectedTargetDevices.add(name)
                     return name
                 }
@@ -526,7 +726,7 @@ object RoadSyncBridge {
             for (device in gattConnected) {
                 val name = try { device.name ?: "" } catch (_: SecurityException) { "" }
                 if (excluded != null && name.equals(excluded, ignoreCase = true)) continue
-                if (isTargetDeviceName(name)) {
+                if (predicate(name)) {
                     activeConnectedTargetDevices.add(name)
                     return name
                 }
@@ -538,11 +738,16 @@ object RoadSyncBridge {
     }
 
     private fun isBluetoothDeviceActuallyConnected(device: BluetoothDevice): Boolean {
+        return queryIsConnected(device) == true
+    }
+
+    /** @return status link ACL, atau null bila API tidak dapat dipanggil di perangkat ini. */
+    private fun queryIsConnected(device: BluetoothDevice): Boolean? {
         return try {
             val method = BluetoothDevice::class.java.getMethod("isConnected")
-            (method.invoke(device) as? Boolean) == true
+            method.invoke(device) as? Boolean
         } catch (_: Exception) {
-            false
+            null
         }
     }
 }

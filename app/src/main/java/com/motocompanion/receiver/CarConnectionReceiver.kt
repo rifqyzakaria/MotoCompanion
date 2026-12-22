@@ -36,9 +36,9 @@ class CarConnectionReceiver : BroadcastReceiver() {
             } catch (_: Exception) {}
         } else if (action == UiModeManager.ACTION_EXIT_CAR_MODE) {
             Log.i(tag, "Keluar dari mode mobil. Memeriksa koneksi motor Honda...")
-            val isBikeConnected = RoadSyncBridge.getConnectedDeviceName(context) != null
+            val isBikeConnected = RoadSyncBridge.getConnectedDashboardName(context) != null
             if (isBikeConnected && RoadSyncBridge.isAutoStartEnabled(context)) {
-                RoadSyncBridge.startAllServices(context, "Keluar dari Android Auto & Motor Honda Terhubung")
+                RoadSyncBridge.startAllServices(context, "Keluar dari Android Auto & Dashboard Motor Terhubung")
             }
         }
     }

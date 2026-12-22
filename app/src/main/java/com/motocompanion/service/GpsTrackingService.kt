@@ -57,6 +57,7 @@ class GpsTrackingService : Service(), LocationListener {
         const val EXTRA_ACCURACY = "accuracy"
         const val EXTRA_SATELLITES = "satellites"
         const val EXTRA_LOCKED = "gps_locked"
+        const val EXTRA_ALLOW_HUD = "allow_manual_hud"
 
         @Volatile
         var latestGpsData: StabilizedGpsData? = null
@@ -113,9 +114,11 @@ class GpsTrackingService : Service(), LocationListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val allowManualHud = intent?.getBooleanExtra(EXTRA_ALLOW_HUD, false) == true
+        val isDashboardActive = RoadSyncBridge.isRoadSyncActive || RoadSyncBridge.getConnectedDashboardName(this) != null
         if (!hasAnyLocationPermission() ||
             RoadSyncBridge.isAndroidAutoConnected(this) ||
-            !RoadSyncBridge.isGpsRealtimeEnabled(this)
+            (!allowManualHud && (!RoadSyncBridge.isGpsRealtimeEnabled(this) || !isDashboardActive))
         ) {
             stopSelf()
             return START_NOT_STICKY

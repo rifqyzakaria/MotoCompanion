@@ -20,6 +20,8 @@ import androidx.appcompat.app.AppCompatActivity
 import com.motocompanion.R
 import com.motocompanion.databinding.ActivityHudBinding
 import com.motocompanion.service.GpsTrackingService
+import com.motocompanion.service.MediaSessionService
+import com.motocompanion.service.NotificationAnnouncerService
 import com.motocompanion.util.MediaControlDispatcher
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -59,16 +61,23 @@ class HudActivity : AppCompatActivity(), SensorEventListener {
 
     private val gpsReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == GpsTrackingService.BROADCAST_GPS_UPDATE) {
-                val speed = intent.getFloatExtra(GpsTrackingService.EXTRA_SPEED_KMH, 0f)
-                val bearing = intent.getFloatExtra(GpsTrackingService.EXTRA_BEARING, 0f)
-                val altitude = intent.getDoubleExtra(GpsTrackingService.EXTRA_ALTITUDE, 0.0)
-                val accuracy = intent.getFloatExtra(GpsTrackingService.EXTRA_ACCURACY, 0f)
+            when (intent?.action) {
+                GpsTrackingService.BROADCAST_GPS_UPDATE -> {
+                    val speed = intent.getFloatExtra(GpsTrackingService.EXTRA_SPEED_KMH, 0f)
+                    val bearing = intent.getFloatExtra(GpsTrackingService.EXTRA_BEARING, 0f)
+                    val altitude = intent.getDoubleExtra(GpsTrackingService.EXTRA_ALTITUDE, 0.0)
+                    val accuracy = intent.getFloatExtra(GpsTrackingService.EXTRA_ACCURACY, 0f)
 
-                currentSpeedKmh = speed
-                currentGpsBearing = bearing
+                    currentSpeedKmh = speed
+                    currentGpsBearing = bearing
 
-                updateSpeedAndStats(speed, altitude, accuracy)
+                    updateSpeedAndStats(speed, altitude, accuracy)
+                }
+                NotificationAnnouncerService.BROADCAST_NAV_UPDATE -> {
+                    val navTitle = intent.getStringExtra(NotificationAnnouncerService.EXTRA_NAV_TITLE).orEmpty()
+                    val navSubtitle = intent.getStringExtra(NotificationAnnouncerService.EXTRA_NAV_SUBTITLE).orEmpty()
+                    updateHudNavBanner(navTitle, navSubtitle)
+                }
             }
         }
     }
@@ -118,6 +127,8 @@ class HudActivity : AppCompatActivity(), SensorEventListener {
         super.onResume()
         enableImmersiveMode()
         updateHudMediaInfo()
+        val activeNav = MediaSessionService.activeNavInstruction
+        updateHudNavBanner(activeNav?.displayTitle.orEmpty(), activeNav?.displaySubtitle.orEmpty())
 
         if (rotationVectorSensor != null) {
             sensorManager.registerListener(this, rotationVectorSensor, SensorManager.SENSOR_DELAY_UI)
@@ -126,7 +137,10 @@ class HudActivity : AppCompatActivity(), SensorEventListener {
             magnetometer?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
         }
 
-        val filter = IntentFilter(GpsTrackingService.BROADCAST_GPS_UPDATE)
+        val filter = IntentFilter().apply {
+            addAction(GpsTrackingService.BROADCAST_GPS_UPDATE)
+            addAction(NotificationAnnouncerService.BROADCAST_NAV_UPDATE)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(gpsReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
@@ -238,6 +252,22 @@ class HudActivity : AppCompatActivity(), SensorEventListener {
         val modeLabel = if (isUsingGps) getString(R.string.hud_compass_mode_gps) else getString(R.string.hud_compass_mode_sensor)
         binding.tvBearingDegrees.text = String.format(Locale.getDefault(), "%03d° · %s", headingInt, modeLabel)
         binding.tvCardinalDirection.text = getCardinal(currentFilteredAzimuth)
+    }
+
+    private fun updateHudNavBanner(title: String, subtitle: String) {
+        if (title.isNotBlank()) {
+            val label = if (subtitle.isNotBlank() && subtitle != "Google Maps") {
+                "$title · $subtitle"
+            } else {
+                title
+            }
+            binding.tvHudNavBanner.text = label
+            binding.tvHudNavBanner.visibility = View.VISIBLE
+            binding.viewHudTopSpacer.visibility = View.GONE
+        } else {
+            binding.tvHudNavBanner.visibility = View.GONE
+            binding.viewHudTopSpacer.visibility = View.VISIBLE
+        }
     }
 
     private fun updateSpeedAndStats(speed: Float, altitude: Double, accuracy: Float) {

@@ -17,10 +17,20 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
     private val tag = "TtsManager"
     private var tts: TextToSpeech? = null
+    @Volatile
     private var isInitialized = false
+    @Volatile
+    private var pendingSpeech: Pair<String, Boolean>? = null
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
+
+    private val speechAudioAttributes: AudioAttributes by lazy {
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+    }
 
     var speechRate: Float = 1.0f
         set(value) {
@@ -47,8 +57,20 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
             tts?.setSpeechRate(speechRate)
             tts?.setPitch(1.0f)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                try {
+                    tts?.setAudioAttributes(speechAudioAttributes)
+                } catch (_: Exception) {}
+            }
             setupProgressListener()
             isInitialized = true
+
+            // Jika ada pengumuman (mis. panggilan masuk WA) yang sempat tiba saat TTS belum selesai init, langsung ucapkan
+            val queued = pendingSpeech
+            pendingSpeech = null
+            if (queued != null) {
+                speak(queued.first, queued.second)
+            }
         } else {
             Log.e(tag, "Gagal menginisialisasi TextToSpeech, status: $status")
         }
@@ -83,15 +105,16 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     }
 
     /**
-     * Membacakan teks ke Intercom / Headset dengan Audio Ducking
+     * Membacakan teks ke Intercom / Headset dengan Audio Ducking dan antrean cold-start.
      */
     fun speak(text: String, isPriority: Boolean = false) {
+        if (text.isBlank()) return
         if (!isInitialized) {
-            Log.w(tag, "TTS belum siap")
+            Log.i(tag, "TTS sedang inisialisasi, mengantrekan teks untuk diucapkan segera")
+            pendingSpeech = text to isPriority
             return
         }
 
-        // Minta Audio Focus sementara (agar musik otomatis mengecil saat suara TTS keluar)
         requestAudioFocus()
 
         val utteranceId = UUID.randomUUID().toString()
@@ -106,19 +129,15 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun stop() {
+        pendingSpeech = null
         tts?.stop()
         abandonAudioFocus()
     }
 
     private fun requestAudioFocus() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val playbackAttributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build()
-
             val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                .setAudioAttributes(playbackAttributes)
+                .setAudioAttributes(speechAudioAttributes)
                 .setAcceptsDelayedFocusGain(true)
                 .setOnAudioFocusChangeListener { focusChange ->
                     Log.d(tag, "AudioFocus change: $focusChange")

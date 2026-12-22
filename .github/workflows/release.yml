@@ -73,15 +73,15 @@ jobs:
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || steps.app_version.outputs.tag }}
-          name: "H-Sync ${{ steps.app_version.outputs.tag }} (Auto-Disconnect Player & Realtime Maps Optimization)"
+          name: "H-Sync ${{ steps.app_version.outputs.tag }} (Dashboard-Only Bluetooth Lock, Compact Maps TFT Turn-by-Turn & WhatsApp Caller Name Fix)"
           body: |
             ## Changelog
-            - **Auto-Disconnect Player on Bike Bluetooth Loss**: Automatically pauses external players (BitChord, Spotify, YouTube Music, etc.) and stops the built-in player & H-Sync services as soon as the motorcycle dashboard Bluetooth disconnects (ACL, A2DP, HFP, Bluetooth OFF, or `ACTION_AUDIO_BECOMING_NOISY`).
-            - **Zero-Lag Realtime Maps with RoadSync**: Eliminated 1-second MediaSession notification & Spotify broadcast flooding, moved cooperative FusedLocationProvider updates to a dedicated background `HandlerThread` with `maxUpdateDelayMillis = 0`, and throttled GPS notification refreshes so RoadSync Turn-by-Turn Maps stays instant and error-free.
-            - **Reliable In-App Auto-Update**: Dynamic release tagging from `build.gradle.kts` and non-cached GitHub release checks with clear error feedback.
+            - **Dashboard-Only Bluetooth Lifecycle**: H-Sync now runs exclusively while connected to the motorcycle dashboard Bluetooth (ignoring standalone helmet intercoms/earbuds) and automatically disconnects player + background services the instant the dashboard link drops, backed by a lightweight 15s watchdog and automatic dashboard learning.
+            - **Compact Google Maps Turn-by-Turn on TFT & HUD**: Passively reads active Google Maps navigation without interfering with Honda RoadSync and shortens verbose instructions (e.g. `Belok kiri ke Jalan H. Nawi` -> `↰ ke Jln. H. Nawi`) for instant readability on the TFT dashboard and HUD.
+            - **WhatsApp Incoming Call Contact Name Fix**: Upgraded `ContactNameResolver` to 4-stage phonebook matching (`PhoneLookup`, `NORMALIZED_NUMBER`, WhatsApp ContactsProvider JIDs, and digit-stripped suffix scan), fixed embedded phone number detection, improved Android 12–15 `CallStyle` ringing detection, added cold-start TTS queuing, and pushed resolved caller names instantly to the TFT display.
 
             ## Install
-            **Android** (8.0 / API 26+): installs straight over v1.8.0 via `MotoCompanion.apk` by `rifqyzakaria`.
+            **Android** (8.0 / API 26+): installs straight over v1.8.1 via `MotoCompanion.apk` by `rifqyzakaria`.
           files: release_assets/MotoCompanion.apk
           draft: false
           prerelease: false

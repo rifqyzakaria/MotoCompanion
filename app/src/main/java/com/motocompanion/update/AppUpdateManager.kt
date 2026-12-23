@@ -80,9 +80,10 @@ object AppUpdateManager {
         val mainHandler = Handler(Looper.getMainLooper())
 
         thread {
+            var connection: HttpURLConnection? = null
             try {
                 val apiUrl = "https://api.github.com/repos/$repoPath/releases/latest"
-                val connection = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+                val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     useCaches = false
                     setRequestProperty("Accept", "application/vnd.github.v3+json")
@@ -91,10 +92,11 @@ object AppUpdateManager {
                     connectTimeout = 8000
                     readTimeout = 8000
                 }
+                connection = conn
 
-                val responseCode = connection.responseCode
+                val responseCode = conn.responseCode
                 if (responseCode == 200) {
-                    val response = connection.inputStream.bufferedReader().use { it.readText() }
+                    val response = conn.inputStream.bufferedReader().use { it.readText() }
                     val json = JSONObject(response)
 
                     val tagName = json.getString("tag_name")
@@ -149,6 +151,8 @@ object AppUpdateManager {
                         Toast.makeText(context, "Gagal terhubung ke GitHub: ${e.message}", Toast.LENGTH_SHORT).show()
                     }
                 }
+            } finally {
+                try { connection?.disconnect() } catch (_: Exception) {}
             }
         }
     }
@@ -177,10 +181,14 @@ object AppUpdateManager {
         // Cegah duplikasi modal jika sudah sedang tampil
         if (activeUpdateDialog?.isShowing == true) return
 
-        // Keamanan Anti-Tamper: Verifikasi bahwa URL unduhan resmi berasal dari github.com / githubusercontent
+        // Keamanan Anti-Tamper: Verifikasi bahwa URL unduhan resmi berasal dari github.com / githubusercontent via HTTPS
         val uri = Uri.parse(release.apkDownloadUrl)
         val host = uri.host?.lowercase() ?: ""
-        if (!host.endsWith("github.com") && !host.endsWith("githubusercontent.com")) {
+        val isOfficialGitHubHost = host == "github.com" ||
+            host.endsWith(".github.com") ||
+            host == "githubusercontent.com" ||
+            host.endsWith(".githubusercontent.com")
+        if (!uri.scheme.equals("https", ignoreCase = true) || !isOfficialGitHubHost) {
             Toast.makeText(context, "Peringatan Keamanan: URL pembaruan tidak resmi!", Toast.LENGTH_LONG).show()
             return
         }
@@ -266,15 +274,21 @@ object AppUpdateManager {
             val mainHandler = Handler(Looper.getMainLooper())
 
             thread {
+                var conn: HttpURLConnection? = null
                 try {
                     if (partApkFile.exists()) partApkFile.delete()
-                    val conn = (URL(release.apkDownloadUrl).openConnection() as HttpURLConnection).apply {
+                    conn = (URL(release.apkDownloadUrl).openConnection() as HttpURLConnection).apply {
                         setRequestProperty("User-Agent", "rifqyzakaria-HSync")
                         connectTimeout = 15000
                         readTimeout = 20000
                         instanceFollowRedirects = true
                     }
                     activeConnection = conn
+
+                    val responseCode = conn.responseCode
+                    if (responseCode != HttpURLConnection.HTTP_OK) {
+                        throw java.io.IOException("HTTP $responseCode")
+                    }
 
                     val contentLength = conn.contentLength
                     var lastReportedProgress = 0
@@ -337,6 +351,11 @@ object AppUpdateManager {
                                 switchToErrorState()
                             }
                         }
+                    }
+                } finally {
+                    try { conn?.disconnect() } catch (_: Exception) {}
+                    if (activeConnection === conn) {
+                        activeConnection = null
                     }
                 }
             }
